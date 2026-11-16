@@ -6,7 +6,7 @@
 
 **Class colors for the original Blizzard party frames.**
 
-A lightweight addon for **WoW Forever**. It colors the health bars (and optionally the names) of your party members in their class color – on the original party frames, not the raid-style frames.
+A lightweight addon for **WoW Forever**. It colors the health bars (and optionally the names) of your party members in their class color and shows their buffs and debuffs below each frame – on the original party frames, not the raid-style frames.
 
 ## Features
 
@@ -14,6 +14,7 @@ A lightweight addon for **WoW Forever**. It colors the health bars (and optional
 - Optional class-colored names
 - Optional flat bar texture for stronger colors
 - Offline party members are shown in gray
+- Buffs and debuffs below each party frame (up to 4 debuffs with dispel-type border, up to 8 buffs, with cooldown swipe, stacks and tooltip)
 - Settings panel under **Options → AddOns** with a live preview (dummy party that updates instantly)
 - Supports `CUSTOM_CLASS_COLORS` if another addon provides it
 - No changes to Blizzard code or tables – safe against taint
@@ -36,6 +37,7 @@ Open the settings with `/mpc` or via **Options → AddOns → Mirra's Party Colo
 | Class-colored health bars | on | Colors the health bars in the class color |
 | Class-colored names | off | Also colors the name above each party frame |
 | Flat bar texture | off | Uses a plain texture instead of the desaturated Blizzard texture |
+| Buffs and debuffs | on | Shows each party member's debuffs and buffs below their party frame |
 
 ### Commands
 
@@ -45,6 +47,7 @@ Open the settings with `/mpc` or via **Options → AddOns → Mirra's Party Colo
 | `/mpc toggle` | Toggle class-colored health bars |
 | `/mpc name` | Toggle class-colored names |
 | `/mpc flat` | Toggle the flat bar texture |
+| `/mpc auras` | Toggle buffs and debuffs below the party frames |
 
 ## Compatibility
 

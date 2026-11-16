@@ -9,6 +9,8 @@ local L = {
     NAME_DESC     = "Also colors the name above each party frame.",
     FLAT          = "Flat bar texture",
     FLAT_DESC     = "Uses a plain texture instead of the desaturated Blizzard texture (stronger colors).",
+    AURAS         = "Buffs and debuffs",
+    AURAS_DESC    = "Shows each party member's debuffs and buffs below their party frame.",
     PREVIEW       = "Preview",
     PREVIEW_DESC  = "(dummy party – updates live with your settings)",
     SHUFFLE       = "Shuffle classes",
@@ -20,12 +22,14 @@ local L = {
     CHAT_ENABLED  = "Class colors",
     CHAT_NAME     = "Class-colored names",
     CHAT_FLAT     = "Flat texture",
+    CHAT_AURAS    = "Buffs and debuffs",
 }
 
 local defaults = {
     enabled   = true,
     colorName = false,
     flat      = false,
+    showAuras = true,
 }
 
 local FLAT_TEXTURE = "Interface\\TargetingFrame\\UI-StatusBar"
@@ -164,6 +168,184 @@ local function ApplyToFrame(frame)
     end
 end
 
+local MAX_DEBUFFS = 4
+local MAX_BUFFS = 8
+local AURA_SIZE = 15
+local AURA_SPACING = 2
+local AURA_GROUP_GAP = 6
+local auraRows = setmetatable({}, { __mode = "k" })
+
+local function IsSecret(v)
+    return issecretvalue ~= nil and issecretvalue(v)
+end
+
+local function GetDebuffColor(dispelName)
+    local colors = DebuffTypeColor
+    local c
+    if colors and not IsSecret(dispelName) then
+        c = colors[dispelName or "none"]
+    end
+    c = c or (colors and colors.none)
+    if c then return c.r, c.g, c.b end
+    return 0.8, 0, 0
+end
+
+local function AuraButton_OnEnter(self)
+    if not self.unit or not self.auraInstanceID then return end
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOMRIGHT")
+    local method = self.isBuff and GameTooltip.SetUnitBuffByAuraInstanceID or GameTooltip.SetUnitDebuffByAuraInstanceID
+    if method and pcall(method, GameTooltip, self.unit, self.auraInstanceID) then
+        GameTooltip:Show()
+    else
+        GameTooltip:Hide()
+    end
+end
+
+local function AuraButton_OnLeave(self)
+    if GameTooltip:IsOwned(self) then GameTooltip:Hide() end
+end
+
+local function CreateAuraButton(parent)
+    local b = CreateFrame("Frame", nil, parent)
+    b:SetSize(AURA_SIZE, AURA_SIZE)
+    b:EnableMouse(true)
+    if b.SetMouseClickEnabled then b:SetMouseClickEnabled(false) end
+
+    b.Border = b:CreateTexture(nil, "BACKGROUND")
+    b.Border:SetPoint("TOPLEFT", -1, 1)
+    b.Border:SetPoint("BOTTOMRIGHT", 1, -1)
+    b.Border:SetColorTexture(0, 0, 0, 1)
+
+    b.Icon = b:CreateTexture(nil, "ARTWORK")
+    b.Icon:SetAllPoints()
+    b.Icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+
+    b.Cooldown = CreateFrame("Cooldown", nil, b, "CooldownFrameTemplate")
+    b.Cooldown:SetAllPoints()
+    b.Cooldown:SetReverse(true)
+    b.Cooldown:SetDrawEdge(false)
+    if b.Cooldown.SetHideCountdownNumbers then b.Cooldown:SetHideCountdownNumbers(true) end
+
+    local overlay = CreateFrame("Frame", nil, b)
+    overlay:SetAllPoints()
+    overlay:SetFrameLevel(b.Cooldown:GetFrameLevel() + 1)
+    b.Count = overlay:CreateFontString(nil, "OVERLAY", "NumberFontNormalSmall")
+    b.Count:SetPoint("BOTTOMRIGHT", 3, -2)
+
+    b:SetScript("OnEnter", AuraButton_OnEnter)
+    b:SetScript("OnLeave", AuraButton_OnLeave)
+    return b
+end
+
+local function SetupAuraButton(b, unit, aura, isBuff)
+    local id = aura.auraInstanceID
+    if IsSecret(id) then id = nil end
+    b.unit = unit
+    b.isBuff = isBuff
+    b.auraInstanceID = id
+
+    b.Icon:SetTexture(aura.icon)
+
+    local apps = aura.applications
+    if not IsSecret(apps) then
+        if apps and apps > 1 then
+            b.Count:SetText(apps >= 100 and "*" or apps)
+        else
+            b.Count:SetText("")
+        end
+    elseif id and C_UnitAuras.GetAuraApplicationDisplayCount then
+        b.Count:SetText(C_UnitAuras.GetAuraApplicationDisplayCount(unit, id, 2, 99))
+    else
+        b.Count:SetText("")
+    end
+
+    local expiration, duration = aura.expirationTime, aura.duration
+    if not IsSecret(expiration) and not IsSecret(duration) then
+        if expiration and duration and expiration > 0 and duration > 0 then
+            b.Cooldown:SetCooldown(expiration - duration, duration)
+        else
+            b.Cooldown:Clear()
+        end
+    else
+        local done = false
+        if id and C_UnitAuras.GetAuraDuration and b.Cooldown.SetCooldownFromDurationObject then
+            local ok, durationObject = pcall(C_UnitAuras.GetAuraDuration, unit, id)
+            if ok and durationObject then
+                done = pcall(b.Cooldown.SetCooldownFromDurationObject, b.Cooldown, durationObject)
+            end
+        end
+        if not done then b.Cooldown:Clear() end
+    end
+
+    if isBuff then
+        b.Border:SetColorTexture(0, 0, 0, 1)
+    else
+        local r, g, bl = GetDebuffColor(aura.dispelName)
+        b.Border:SetColorTexture(r, g, bl, 1)
+    end
+    b:Show()
+end
+
+local function GetAuraRow(frame)
+    local row = auraRows[frame]
+    if row then return row end
+    row = CreateFrame("Frame", nil, frame)
+    row:SetSize(1, AURA_SIZE)
+    row:SetPoint("TOPLEFT", frame, "TOPLEFT", 48, -43)
+    row:SetFrameLevel(frame:GetFrameLevel() + 10)
+    row.buttons = {}
+    auraRows[frame] = row
+    return row
+end
+
+local function UpdateAuras(frame)
+    if not frame or not db then return end
+    local blizzardAuras = frame.AuraFrameContainer
+    if blizzardAuras and blizzardAuras.SetAlpha then
+        blizzardAuras:SetAlpha(db.showAuras and 0 or 1)
+    end
+
+    local row = auraRows[frame]
+    local unit = GetUnit(frame)
+    if not db.showAuras or not unit or not UnitExists(unit) or not C_UnitAuras or not C_UnitAuras.GetAuraDataByIndex then
+        if row then row:Hide() end
+        return
+    end
+    row = row or GetAuraRow(frame)
+
+    local count, x = 0, 0
+    local function Fill(filter, max, isBuff)
+        local shown = 0
+        for i = 1, 40 do
+            if shown >= max then break end
+            local aura = C_UnitAuras.GetAuraDataByIndex(unit, i, filter)
+            if not aura then break end
+            count = count + 1
+            shown = shown + 1
+            local b = row.buttons[count]
+            if not b then
+                b = CreateAuraButton(row)
+                row.buttons[count] = b
+            end
+            b:ClearAllPoints()
+            b:SetPoint("LEFT", row, "LEFT", x, 0)
+            x = x + AURA_SIZE + AURA_SPACING
+            SetupAuraButton(b, unit, aura, isBuff)
+        end
+        return shown
+    end
+
+    if Fill("HARMFUL", MAX_DEBUFFS, false) > 0 then
+        x = x + AURA_GROUP_GAP - AURA_SPACING
+    end
+    Fill("HELPFUL", MAX_BUFFS, true)
+
+    for i = count + 1, #row.buttons do
+        row.buttons[i]:Hide()
+    end
+    row:Show()
+end
+
 local function HookFrame(frame)
     if hooked[frame] then return end
     hooked[frame] = true
@@ -183,14 +365,21 @@ local function HookFrame(frame)
             hooksecurefunc(frame, method, function() ApplyToFrame(frame) end)
         end
     end
+    if type(frame.UpdateMember) == "function" then
+        hooksecurefunc(frame, "UpdateMember", function() UpdateAuras(frame) end)
+    end
 
-    frame:HookScript("OnShow", function() ApplyToFrame(frame) end)
+    frame:HookScript("OnShow", function()
+        ApplyToFrame(frame)
+        UpdateAuras(frame)
+    end)
 end
 
 local function UpdateAll()
     for _, frame in ipairs(GetMemberFrames()) do
         HookFrame(frame)
         ApplyToFrame(frame)
+        UpdateAuras(frame)
     end
 end
 
@@ -204,6 +393,7 @@ f:RegisterEvent("UNIT_NAME_UPDATE")
 f:RegisterEvent("UNIT_ENTERED_VEHICLE")
 f:RegisterEvent("UNIT_EXITED_VEHICLE")
 f:RegisterEvent("UNIT_CONNECTION")
+f:RegisterEvent("UNIT_AURA")
 
 f:SetScript("OnEvent", function(self, event, arg1)
     if event == "ADDON_LOADED" then
@@ -233,6 +423,13 @@ f:SetScript("OnEvent", function(self, event, arg1)
         return
     end
     if not db then return end
+    if event == "UNIT_AURA" then
+        if not db.showAuras then return end
+        for frame in pairs(hooked) do
+            if GetUnit(frame) == arg1 then UpdateAuras(frame) end
+        end
+        return
+    end
     C_Timer.After(0, UpdateAll)
 end)
 
@@ -310,11 +507,14 @@ CreateOptionsPanel = function()
     local cbFlat = CreateCheckbox(panel, "flat",
         L.FLAT, L.FLAT_DESC,
         cbName, -22)
+    local cbAuras = CreateCheckbox(panel, "showAuras",
+        L.AURAS, L.AURAS_DESC,
+        cbFlat, -22)
     cbName.dependsOnEnabled = true
     cbFlat.dependsOnEnabled = true
 
     local previewTitle = panel:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    previewTitle:SetPoint("TOPLEFT", cbFlat, "BOTTOMLEFT", 2, -34)
+    previewTitle:SetPoint("TOPLEFT", cbAuras, "BOTTOMLEFT", 2, -34)
     previewTitle:SetText(L.PREVIEW)
 
     local previewSub = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
@@ -325,6 +525,13 @@ CreateOptionsPanel = function()
     local dummyFill  = { 0.92, 0.64, 0.81, 0.47 }
     local dummyHP    = { "41.2k", "22.8k", "33.5k", "17.1k" }
     local dummyClass = { "PALADIN", "MAGE", "DRUID", "HUNTER" }
+    local dummyAuras = {
+        { { "Spell_Shadow_ShadowWordPain", "Magic" }, { "Spell_Holy_WordFortitude" }, { "Spell_Nature_Regeneration" } },
+        { { "Spell_Holy_WordFortitude" }, { "Spell_Holy_MagicalSentry" }, { "Spell_Nature_Rejuvenation" } },
+        { { "Spell_Nature_CorrosiveBreath", "Poison" }, { "Spell_Holy_WordFortitude" }, { "Spell_Holy_Renew" } },
+        { { "Spell_Shadow_CurseOfSargeras", "Curse" }, { "Spell_Nature_NullifyDisease", "Disease" }, { "Spell_Holy_WordFortitude" } },
+    }
+    local DUMMY_AURA_SIZE = 12
     local dummies = {}
 
     local function SetClassIcon(tex, class)
@@ -339,12 +546,12 @@ CreateOptionsPanel = function()
 
     for i = 1, 4 do
         local d = CreateFrame("Frame", nil, panel)
-        d:SetSize(260, 44)
-        d:SetPoint("TOPLEFT", previewTitle, "BOTTOMLEFT", 0, -10 - (i - 1) * 50)
+        d:SetSize(260, 50)
+        d:SetPoint("TOPLEFT", previewTitle, "BOTTOMLEFT", 0, -10 - (i - 1) * 54)
 
         local ring = d:CreateTexture(nil, "BACKGROUND")
         ring:SetSize(44, 44)
-        ring:SetPoint("LEFT", 0, 0)
+        ring:SetPoint("TOPLEFT", 0, 0)
         ring:SetColorTexture(0, 0, 0, 0)
         local portrait = d:CreateTexture(nil, "ARTWORK")
         portrait:SetSize(40, 40)
@@ -377,7 +584,33 @@ CreateOptionsPanel = function()
         mpBg:SetAllPoints()
         mpBg:SetColorTexture(0, 0, 0, 0.7)
 
-        d.portrait, d.name, d.hp = portrait, name, hp
+        local auraRow = CreateFrame("Frame", nil, d)
+        auraRow:SetSize(1, DUMMY_AURA_SIZE)
+        auraRow:SetPoint("TOPLEFT", mp, "BOTTOMLEFT", 1, -4)
+        local x = 0
+        local lastWasDebuff = false
+        for _, a in ipairs(dummyAuras[i]) do
+            local isDebuff = a[2] ~= nil
+            if lastWasDebuff and not isDebuff then x = x + AURA_GROUP_GAP - AURA_SPACING end
+            local border = auraRow:CreateTexture(nil, "BACKGROUND")
+            border:SetSize(DUMMY_AURA_SIZE + 2, DUMMY_AURA_SIZE + 2)
+            border:SetPoint("TOPLEFT", auraRow, "TOPLEFT", x - 1, 1)
+            if isDebuff then
+                local r, g, b = GetDebuffColor(a[2])
+                border:SetColorTexture(r, g, b, 1)
+            else
+                border:SetColorTexture(0, 0, 0, 1)
+            end
+            local icon = auraRow:CreateTexture(nil, "ARTWORK")
+            icon:SetSize(DUMMY_AURA_SIZE, DUMMY_AURA_SIZE)
+            icon:SetPoint("TOPLEFT", auraRow, "TOPLEFT", x, 0)
+            icon:SetTexture("Interface\\Icons\\" .. a[1])
+            icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            x = x + DUMMY_AURA_SIZE + AURA_SPACING
+            lastWasDebuff = isDebuff
+        end
+
+        d.portrait, d.name, d.hp, d.auras = portrait, name, hp, auraRow
         dummies[i] = d
     end
 
@@ -454,12 +687,13 @@ CreateOptionsPanel = function()
             else
                 d.name:SetTextColor(1, 0.82, 0)
             end
+            d.auras:SetShown(db.showAuras)
         end
     end
 
     local resetBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-    resetBtn:SetSize(180, 24)
-    resetBtn:SetPoint("TOPLEFT", dummies[4], "BOTTOMLEFT", 0, -20)
+    resetBtn:SetSize(140, 22)
+    resetBtn:SetPoint("TOPLEFT", shuffleBtn, "BOTTOMLEFT", 0, -8)
     resetBtn:SetText(L.RESET)
     resetBtn:SetScript("OnClick", function()
         for k, v in pairs(defaults) do db[k] = v end
@@ -469,7 +703,7 @@ CreateOptionsPanel = function()
     end)
 
     local hint = panel:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
-    hint:SetPoint("TOPLEFT", resetBtn, "BOTTOMLEFT", 2, -10)
+    hint:SetPoint("TOPLEFT", dummies[4], "BOTTOMLEFT", 2, -10)
     hint:SetWidth(520)
     hint:SetJustifyH("LEFT")
     hint:SetText(L.HINT)
@@ -512,6 +746,9 @@ SlashCmdList.MPC = function(msg)
     elseif msg == "flat" then
         db.flat = not db.flat
         print(PREFIX .. L.CHAT_FLAT .. " " .. OnOff(db.flat))
+    elseif msg == "auras" then
+        db.showAuras = not db.showAuras
+        print(PREFIX .. L.CHAT_AURAS .. " " .. OnOff(db.showAuras))
     else
         OpenSettings()
         return

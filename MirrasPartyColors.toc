@@ -1,8 +1,8 @@
 ## Interface: 16001
 ## Title: Mirra's Party Colors
-## Notes: Shows class colors on the original Blizzard party frames (not raid frames).
+## Notes: Shows class colors and buffs/debuffs on the original Blizzard party frames (not raid frames).
 ## Author: Kekshaus
-## Version: 1.5.1
+## Version: 1.6.0
 ## IconTexture: Interface\AddOns\MirrasPartyColors\Logo
 ## SavedVariables: MPC_DB
 
