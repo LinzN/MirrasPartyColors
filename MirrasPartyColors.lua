@@ -298,17 +298,32 @@ local function GetAuraRow(frame)
     return row
 end
 
-local function UpdateAuras(frame)
-    if not frame or not db then return end
+local function AurasRestricted()
+    return C_Secrets ~= nil and C_Secrets.ShouldAurasBeSecret ~= nil and C_Secrets.ShouldAurasBeSecret()
+end
+
+local function IsAuraIndexSecret(unit, index, filter)
+    return C_Secrets ~= nil and C_Secrets.ShouldUnitAuraIndexBeSecret ~= nil
+        and C_Secrets.ShouldUnitAuraIndexBeSecret(unit, index, filter)
+end
+
+local function SetBlizzardAurasVisible(frame, visible)
     local blizzardAuras = frame.AuraFrameContainer
     if blizzardAuras and blizzardAuras.SetAlpha then
-        blizzardAuras:SetAlpha(db.showAuras and 0 or 1)
+        blizzardAuras:SetAlpha(visible and 1 or 0)
     end
+end
 
+local function UpdateAuras(frame)
+    if not frame or not db then return end
     local row = auraRows[frame]
     local unit = GetUnit(frame)
-    if not db.showAuras or not unit or not UnitExists(unit) or not C_UnitAuras or not C_UnitAuras.GetAuraDataByIndex then
+    local active = db.showAuras and unit and UnitExists(unit)
+        and C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
+        and not AurasRestricted()
+    if not active then
         if row then row:Hide() end
+        SetBlizzardAurasVisible(frame, true)
         return
     end
     row = row or GetAuraRow(frame)
@@ -318,7 +333,9 @@ local function UpdateAuras(frame)
         local shown = 0
         for i = 1, 40 do
             if shown >= max then break end
-            local aura = C_UnitAuras.GetAuraDataByIndex(unit, i, filter)
+            if IsAuraIndexSecret(unit, i, filter) then return nil end
+            local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, unit, i, filter)
+            if not ok then return nil end
             if not aura then break end
             count = count + 1
             shown = shown + 1
@@ -335,15 +352,24 @@ local function UpdateAuras(frame)
         return shown
     end
 
-    if Fill("HARMFUL", MAX_DEBUFFS, false) > 0 then
-        x = x + AURA_GROUP_GAP - AURA_SPACING
+    local debuffs = Fill("HARMFUL", MAX_DEBUFFS, false)
+    local buffs
+    if debuffs then
+        if debuffs > 0 then x = x + AURA_GROUP_GAP - AURA_SPACING end
+        buffs = Fill("HELPFUL", MAX_BUFFS, true)
     end
-    Fill("HELPFUL", MAX_BUFFS, true)
+
+    if not debuffs or not buffs then
+        row:Hide()
+        SetBlizzardAurasVisible(frame, true)
+        return
+    end
 
     for i = count + 1, #row.buttons do
         row.buttons[i]:Hide()
     end
     row:Show()
+    SetBlizzardAurasVisible(frame, false)
 end
 
 local function HookFrame(frame)
@@ -394,6 +420,8 @@ f:RegisterEvent("UNIT_ENTERED_VEHICLE")
 f:RegisterEvent("UNIT_EXITED_VEHICLE")
 f:RegisterEvent("UNIT_CONNECTION")
 f:RegisterEvent("UNIT_AURA")
+f:RegisterEvent("PLAYER_REGEN_DISABLED")
+f:RegisterEvent("PLAYER_REGEN_ENABLED")
 
 f:SetScript("OnEvent", function(self, event, arg1)
     if event == "ADDON_LOADED" then
