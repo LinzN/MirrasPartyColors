@@ -34,52 +34,83 @@ local defaults = {
 
 local FLAT_TEXTURE = "Interface\\TargetingFrame\\UI-StatusBar"
 
+local abs = math.abs
+
 local db
 local hooked = {}
-local originalNameColor = {}
+local originalNameColor = setmetatable({}, { __mode = "k" })
+local barToFrame = setmetatable({}, { __mode = "k" })
+local unitFrames = setmetatable({}, { __mode = "v" })
+
+local MEMBER_FRAME_KEYS = { "MemberFrame1", "MemberFrame2", "MemberFrame3", "MemberFrame4" }
+local PARTY_MEMBER_FRAME_NAMES = { "PartyMemberFrame1", "PartyMemberFrame2", "PartyMemberFrame3", "PartyMemberFrame4" }
+local memberFrames = {}
 
 local function GetMemberFrames()
-    local frames = {}
+    local count = 0
     if PartyFrame then
         if PartyFrame.PartyMemberFramePool and PartyFrame.PartyMemberFramePool.EnumerateActive then
             for frame in PartyFrame.PartyMemberFramePool:EnumerateActive() do
-                frames[#frames + 1] = frame
+                count = count + 1
+                memberFrames[count] = frame
             end
         end
-        if #frames == 0 then
+        if count == 0 then
             for i = 1, 4 do
-                local f = PartyFrame["MemberFrame" .. i]
-                if f then frames[#frames + 1] = f end
+                local f = PartyFrame[MEMBER_FRAME_KEYS[i]]
+                if f then
+                    count = count + 1
+                    memberFrames[count] = f
+                end
             end
         end
     end
-    if #frames == 0 then
+    if count == 0 then
         for i = 1, 4 do
-            local f = _G["PartyMemberFrame" .. i]
-            if f then frames[#frames + 1] = f end
+            local f = _G[PARTY_MEMBER_FRAME_NAMES[i]]
+            if f then
+                count = count + 1
+                memberFrames[count] = f
+            end
         end
     end
-    return frames
+    for i = count + 1, #memberFrames do
+        memberFrames[i] = nil
+    end
+    return memberFrames
 end
 
 local function GetHealthBar(frame)
-    return frame.healthbar
+    local bar = frame.healthbar
         or frame.HealthBar
         or (frame.HealthBarContainer and frame.HealthBarContainer.HealthBar)
-        or (frame.GetName and frame:GetName() and _G[frame:GetName() .. "HealthBar"])
+    if bar then return bar end
+    local n = frame.GetName and frame:GetName()
+    return n and _G[n .. "HealthBar"] or nil
 end
 
 local function GetNameText(frame)
-    return frame.name or frame.Name
-        or (frame.GetName and frame:GetName() and _G[frame:GetName() .. "Name"])
+    local name = frame.name or frame.Name
+    if name then return name end
+    local n = frame.GetName and frame:GetName()
+    return n and _G[n .. "Name"] or nil
 end
 
 local function GetUnit(frame)
     return frame.unit or (frame.GetAttribute and frame:GetAttribute("unit"))
 end
 
+local function IsSecret(v)
+    return issecretvalue ~= nil and issecretvalue(v)
+end
+
+local function ColorsMatch(r1, g1, b1, r2, g2, b2)
+    if not r1 or not r2 or IsSecret(r1) or IsSecret(g1) or IsSecret(b1) then return false end
+    return abs(r1 - r2) < 0.002 and abs(g1 - g2) < 0.002 and abs(b1 - b2) < 0.002
+end
+
 local function GetClassColor(unit)
-    if not unit or not UnitExists(unit) or not UnitIsPlayer(unit) then return end
+    if not UnitIsPlayer(unit) then return end
     local _, class = UnitClass(unit)
     if not class then return end
     local c = (CUSTOM_CLASS_COLORS and CUSTOM_CLASS_COLORS[class]) or RAID_CLASS_COLORS[class]
@@ -104,6 +135,30 @@ local function RememberOriginalTexture(bar, st)
     st.origTexture = (not st.origAtlas) and tex:GetTexture() or nil
 end
 
+local function SetBarColor(bar, st, r, g, b)
+    local tex = bar:GetStatusBarTexture()
+    if tex and tex.SetDesaturated then
+        if tex.IsDesaturated then
+            if not tex:IsDesaturated() then
+                tex:SetDesaturated(true)
+            end
+        elseif not st.desaturated or st.desatTex ~= tex then
+            tex:SetDesaturated(true)
+        end
+        st.desaturated = true
+        st.desatTex = tex
+    end
+    local cr, cg, cb
+    if bar.GetStatusBarColor then
+        cr, cg, cb = bar:GetStatusBarColor()
+    end
+    if not ColorsMatch(cr, cg, cb, r, g, b) then
+        bar:SetStatusBarColor(r, g, b)
+    end
+    st.r, st.g, st.b = r, g, b
+    st.colored = true
+end
+
 local function RestoreBar(bar, st)
     if st.flat then
         if st.origAtlas then
@@ -118,37 +173,52 @@ local function RestoreBar(bar, st)
     if tex and tex.SetDesaturated then tex:SetDesaturated(false) end
     bar:SetStatusBarColor(1, 1, 1)
     st.colored = nil
+    st.desaturated = nil
+    st.desatTex = nil
+    st.r, st.g, st.b = nil, nil, nil
+    st.offline = nil
+    st.unit = nil
 end
 
 local function ApplyToFrame(frame)
     if not frame or not db then return end
     local bar = GetHealthBar(frame)
     local unit = GetUnit(frame)
-    local r, g, b = GetClassColor(unit)
-    local active = db.enabled and r ~= nil
+    if unit and hooked[frame] then
+        unitFrames[unit] = frame
+    end
+    local exists = db.enabled and unit and UnitExists(unit)
+    local r, g, b
+    if exists then
+        r, g, b = GetClassColor(unit)
+    end
+    local active = r ~= nil
 
     if bar then
+        if hooked[frame] then
+            barToFrame[bar] = frame
+        end
         local st = GetState(bar)
-        local offline = db.enabled and unit and UnitExists(unit) and UnitIsConnected and not UnitIsConnected(unit)
+        local offline = (exists and UnitIsConnected and not UnitIsConnected(unit)) and true or false
         if offline then
-            local tex = bar:GetStatusBarTexture()
-            if tex and tex.SetDesaturated then tex:SetDesaturated(true) end
-            bar:SetStatusBarColor(0.5, 0.5, 0.5)
-            st.colored = true
+            SetBarColor(bar, st, 0.5, 0.5, 0.5)
+            st.unit = unit
+            st.offline = true
         elseif active then
             if db.flat then
                 if not st.flat then
                     RememberOriginalTexture(bar, st)
                     bar:SetStatusBarTexture(FLAT_TEXTURE)
                     st.flat = true
+                    st.desaturated = nil
+                    st.desatTex = nil
                 end
             elseif st.flat then
                 RestoreBar(bar, st)
             end
-            local tex = bar:GetStatusBarTexture()
-            if tex and tex.SetDesaturated then tex:SetDesaturated(true) end
-            bar:SetStatusBarColor(r, g, b)
-            st.colored = true
+            SetBarColor(bar, st, r, g, b)
+            st.unit = unit
+            st.offline = false
         elseif st.colored or st.flat then
             RestoreBar(bar, st)
         end
@@ -156,16 +226,52 @@ local function ApplyToFrame(frame)
 
     local name = GetNameText(frame)
     if name then
-        if not originalNameColor[name] then
-            originalNameColor[name] = { name:GetTextColor() }
-        end
         if db.colorName and active then
-            name:SetTextColor(r, g, b)
+            local nr, ng, nb
+            if name.GetTextColor then
+                nr, ng, nb = name:GetTextColor()
+            end
+            local o = originalNameColor[name]
+            if not o then
+                o = { nr, ng, nb }
+                originalNameColor[name] = o
+            end
+            if not o.colored or not ColorsMatch(nr, ng, nb, r, g, b) then
+                name:SetTextColor(r, g, b)
+            end
+            o.colored = true
         else
             local o = originalNameColor[name]
-            name:SetTextColor(o[1], o[2], o[3])
+            if o and o.colored then
+                name:SetTextColor(o[1], o[2], o[3])
+                o.colored = false
+            end
         end
     end
+end
+
+local function OnHealthBarUpdate(bar)
+    if not bar or not db then return end
+    local frame = barToFrame[bar]
+    if not frame then return end
+    local st = barState[bar]
+    if not db.enabled then
+        if st and (st.colored or st.flat) then
+            ApplyToFrame(frame)
+        end
+        return
+    end
+    local unit = GetUnit(frame)
+    if not st or not st.colored or st.unit ~= unit or not st.r then
+        ApplyToFrame(frame)
+        return
+    end
+    local offline = (unit and UnitIsConnected and not UnitIsConnected(unit)) and true or false
+    if offline ~= st.offline then
+        ApplyToFrame(frame)
+        return
+    end
+    SetBarColor(bar, st, st.r, st.g, st.b)
 end
 
 local MAX_DEBUFFS = 4
@@ -174,10 +280,6 @@ local AURA_SIZE = 15
 local AURA_SPACING = 2
 local AURA_GROUP_GAP = 6
 local auraRows = setmetatable({}, { __mode = "k" })
-
-local function IsSecret(v)
-    return issecretvalue ~= nil and issecretvalue(v)
-end
 
 local function GetDebuffColor(dispelName)
     local colors = DebuffTypeColor
@@ -234,6 +336,8 @@ local function CreateAuraButton(parent)
 
     b:SetScript("OnEnter", AuraButton_OnEnter)
     b:SetScript("OnLeave", AuraButton_OnLeave)
+    b._br, b._bg, b._bb = 0, 0, 0
+    b._shown = true
     return b
 end
 
@@ -244,27 +348,42 @@ local function SetupAuraButton(b, unit, aura, isBuff)
     b.isBuff = isBuff
     b.auraInstanceID = id
 
-    b.Icon:SetTexture(aura.icon)
+    local icon = aura.icon
+    if IsSecret(icon) then
+        b.Icon:SetTexture(icon)
+        b._icon = nil
+    elseif b._icon ~= icon then
+        b.Icon:SetTexture(icon)
+        b._icon = icon
+    end
 
     local apps = aura.applications
     if not IsSecret(apps) then
-        if apps and apps > 1 then
-            b.Count:SetText(apps >= 100 and "*" or apps)
-        else
-            b.Count:SetText("")
+        local countText = (apps and apps > 1) and (apps >= 100 and "*" or apps) or ""
+        if b._count ~= countText then
+            b.Count:SetText(countText)
+            b._count = countText
         end
     elseif id and C_UnitAuras.GetAuraApplicationDisplayCount then
         b.Count:SetText(C_UnitAuras.GetAuraApplicationDisplayCount(unit, id, 2, 99))
-    else
+        b._count = nil
+    elseif b._count ~= "" then
         b.Count:SetText("")
+        b._count = ""
     end
 
     local expiration, duration = aura.expirationTime, aura.duration
     if not IsSecret(expiration) and not IsSecret(duration) then
         if expiration and duration and expiration > 0 and duration > 0 then
-            b.Cooldown:SetCooldown(expiration - duration, duration)
-        else
+            if b._expiration ~= expiration or b._duration ~= duration then
+                b.Cooldown:SetCooldown(expiration - duration, duration)
+                b._expiration = expiration
+                b._duration = duration
+            end
+        elseif b._expiration ~= 0 or b._duration ~= 0 then
             b.Cooldown:Clear()
+            b._expiration = 0
+            b._duration = 0
         end
     else
         local done = false
@@ -274,16 +393,31 @@ local function SetupAuraButton(b, unit, aura, isBuff)
                 done = pcall(b.Cooldown.SetCooldownFromDurationObject, b.Cooldown, durationObject)
             end
         end
-        if not done then b.Cooldown:Clear() end
+        if done then
+            b._expiration = false
+            b._duration = false
+        elseif b._expiration ~= 0 or b._duration ~= 0 then
+            b.Cooldown:Clear()
+            b._expiration = 0
+            b._duration = 0
+        end
     end
 
+    local r, g, bl
     if isBuff then
-        b.Border:SetColorTexture(0, 0, 0, 1)
+        r, g, bl = 0, 0, 0
     else
-        local r, g, bl = GetDebuffColor(aura.dispelName)
-        b.Border:SetColorTexture(r, g, bl, 1)
+        r, g, bl = GetDebuffColor(aura.dispelName)
     end
-    b:Show()
+    if b._br ~= r or b._bg ~= g or b._bb ~= bl then
+        b.Border:SetColorTexture(r, g, bl, 1)
+        b._br, b._bg, b._bb = r, g, bl
+    end
+
+    if not b._shown then
+        b:Show()
+        b._shown = true
+    end
 end
 
 local function GetAuraRow(frame)
@@ -294,6 +428,7 @@ local function GetAuraRow(frame)
     row:SetPoint("TOPLEFT", frame, "TOPLEFT", 48, -43)
     row:SetFrameLevel(frame:GetFrameLevel() + 10)
     row.buttons = {}
+    row._shown = true
     auraRows[frame] = row
     return row
 end
@@ -302,110 +437,227 @@ local function AurasRestricted()
     return C_Secrets ~= nil and C_Secrets.ShouldAurasBeSecret ~= nil and C_Secrets.ShouldAurasBeSecret()
 end
 
-local function IsAuraIndexSecret(unit, index, filter)
-    return C_Secrets ~= nil and C_Secrets.ShouldUnitAuraIndexBeSecret ~= nil
-        and C_Secrets.ShouldUnitAuraIndexBeSecret(unit, index, filter)
-end
-
 local function SetBlizzardAurasVisible(frame, visible)
     local blizzardAuras = frame.AuraFrameContainer
     if blizzardAuras and blizzardAuras.SetAlpha then
-        blizzardAuras:SetAlpha(visible and 1 or 0)
+        local alpha = visible and 1 or 0
+        if not blizzardAuras.GetAlpha or blizzardAuras:GetAlpha() ~= alpha then
+            blizzardAuras:SetAlpha(alpha)
+        end
     end
+end
+
+local function FillAuras(row, unit, filter, max, isBuff, count, x, getAura, isIndexSecret)
+    local shown = 0
+    for i = 1, max do
+        if isIndexSecret and isIndexSecret(unit, i, filter) then return nil, count, x end
+        local ok, aura = pcall(getAura, unit, i, filter)
+        if not ok then return nil, count, x end
+        if not aura then break end
+        count = count + 1
+        shown = shown + 1
+        local b = row.buttons[count]
+        if not b then
+            b = CreateAuraButton(row)
+            row.buttons[count] = b
+        end
+        if b._x ~= x then
+            b:ClearAllPoints()
+            b:SetPoint("LEFT", row, "LEFT", x, 0)
+            b._x = x
+        end
+        x = x + AURA_SIZE + AURA_SPACING
+        SetupAuraButton(b, unit, aura, isBuff)
+    end
+    return shown, count, x
 end
 
 local function UpdateAuras(frame)
     if not frame or not db then return end
     local row = auraRows[frame]
+    local getAura = C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
     local unit = GetUnit(frame)
-    local active = db.showAuras and unit and UnitExists(unit)
-        and C_UnitAuras and C_UnitAuras.GetAuraDataByIndex
-        and not AurasRestricted()
+    local active = db.showAuras and getAura and not AurasRestricted() and unit and UnitExists(unit)
     if not active then
-        if row then row:Hide() end
+        if row and row._shown then
+            row:Hide()
+            row._shown = false
+        end
         SetBlizzardAurasVisible(frame, true)
         return
     end
     row = row or GetAuraRow(frame)
 
-    local count, x = 0, 0
-    local function Fill(filter, max, isBuff)
-        local shown = 0
-        for i = 1, 40 do
-            if shown >= max then break end
-            if IsAuraIndexSecret(unit, i, filter) then return nil end
-            local ok, aura = pcall(C_UnitAuras.GetAuraDataByIndex, unit, i, filter)
-            if not ok then return nil end
-            if not aura then break end
-            count = count + 1
-            shown = shown + 1
-            local b = row.buttons[count]
-            if not b then
-                b = CreateAuraButton(row)
-                row.buttons[count] = b
-            end
-            b:ClearAllPoints()
-            b:SetPoint("LEFT", row, "LEFT", x, 0)
-            x = x + AURA_SIZE + AURA_SPACING
-            SetupAuraButton(b, unit, aura, isBuff)
-        end
-        return shown
-    end
-
-    local debuffs = Fill("HARMFUL", MAX_DEBUFFS, false)
+    local isIndexSecret = C_Secrets and C_Secrets.ShouldUnitAuraIndexBeSecret
+    local debuffs, count, x = FillAuras(row, unit, "HARMFUL", MAX_DEBUFFS, false, 0, 0, getAura, isIndexSecret)
     local buffs
     if debuffs then
         if debuffs > 0 then x = x + AURA_GROUP_GAP - AURA_SPACING end
-        buffs = Fill("HELPFUL", MAX_BUFFS, true)
+        buffs, count, x = FillAuras(row, unit, "HELPFUL", MAX_BUFFS, true, count, x, getAura, isIndexSecret)
     end
 
     if not debuffs or not buffs then
-        row:Hide()
+        if row._shown then
+            row:Hide()
+            row._shown = false
+        end
         SetBlizzardAurasVisible(frame, true)
         return
     end
 
-    for i = count + 1, #row.buttons do
-        row.buttons[i]:Hide()
+    local buttons = row.buttons
+    for i = count + 1, #buttons do
+        local b = buttons[i]
+        if b._shown then
+            b:Hide()
+            b._shown = false
+        end
     end
-    row:Show()
+    if not row._shown then
+        row:Show()
+        row._shown = true
+    end
     SetBlizzardAurasVisible(frame, false)
 end
+
+local ART_RESET_METHODS = { "ToPlayerArt", "ToVehicleArt" }
+local APPLY_METHODS = { "UpdateArt", "Setup" }
 
 local function HookFrame(frame)
     if hooked[frame] then return end
     hooked[frame] = true
 
+    local bar = GetHealthBar(frame)
+    if bar then barToFrame[bar] = frame end
+    local unit = GetUnit(frame)
+    if unit then unitFrames[unit] = frame end
+
     local function onArtReset()
-        local bar = GetHealthBar(frame)
-        if bar and barState[bar] then barState[bar].flat = nil end
+        local b = GetHealthBar(frame)
+        if b and barState[b] then
+            local st = barState[b]
+            st.flat = nil
+            st.desaturated = nil
+            st.desatTex = nil
+        end
         ApplyToFrame(frame)
     end
-    for _, method in ipairs({ "ToPlayerArt", "ToVehicleArt" }) do
+    local function onApply()
+        ApplyToFrame(frame)
+    end
+    local function onFullUpdate()
+        ApplyToFrame(frame)
+        UpdateAuras(frame)
+    end
+
+    for _, method in ipairs(ART_RESET_METHODS) do
         if type(frame[method]) == "function" then
             hooksecurefunc(frame, method, onArtReset)
         end
     end
-    for _, method in ipairs({ "UpdateMember", "UpdateArt", "Setup" }) do
+    for _, method in ipairs(APPLY_METHODS) do
         if type(frame[method]) == "function" then
-            hooksecurefunc(frame, method, function() ApplyToFrame(frame) end)
+            hooksecurefunc(frame, method, onApply)
         end
     end
     if type(frame.UpdateMember) == "function" then
-        hooksecurefunc(frame, "UpdateMember", function() UpdateAuras(frame) end)
+        hooksecurefunc(frame, "UpdateMember", onFullUpdate)
     end
 
-    frame:HookScript("OnShow", function()
-        ApplyToFrame(frame)
-        UpdateAuras(frame)
-    end)
+    frame:HookScript("OnShow", onFullUpdate)
 end
 
+local SyncAuraEventRegistration
+
 local function UpdateAll()
+    SyncAuraEventRegistration()
     for _, frame in ipairs(GetMemberFrames()) do
         HookFrame(frame)
         ApplyToFrame(frame)
         UpdateAuras(frame)
+    end
+end
+
+local updatePending = false
+local function RunQueuedUpdate()
+    updatePending = false
+    UpdateAll()
+end
+
+local function QueueUpdateAll()
+    if updatePending then return end
+    updatePending = true
+    C_Timer.After(0, RunQueuedUpdate)
+end
+
+local PARTY_UNITS = {
+    party1 = true,
+    party2 = true,
+    party3 = true,
+    party4 = true,
+}
+
+local function OnPartyUnitEvent(self, event, arg1)
+    if not db or not PARTY_UNITS[arg1] then return end
+    if event == "UNIT_AURA" then
+        if not db.showAuras then return end
+        local frame = unitFrames[arg1]
+        if frame and GetUnit(frame) == arg1 then
+            UpdateAuras(frame)
+            return
+        end
+        for hookedFrame in pairs(hooked) do
+            local u = GetUnit(hookedFrame)
+            if u then unitFrames[u] = hookedFrame end
+            if u == arg1 then UpdateAuras(hookedFrame) end
+        end
+        return
+    end
+    QueueUpdateAll()
+end
+
+local partyUnitFrames = {}
+local auraEventRegistered = false
+
+local function CreatePartyUnitFrame(u1, u2)
+    local uf = CreateFrame("Frame")
+    uf.u1, uf.u2 = u1, u2
+    uf:SetScript("OnEvent", OnPartyUnitEvent)
+    if uf.RegisterUnitEvent then
+        uf:RegisterUnitEvent("UNIT_NAME_UPDATE", u1, u2)
+        uf:RegisterUnitEvent("UNIT_ENTERED_VEHICLE", u1, u2)
+        uf:RegisterUnitEvent("UNIT_EXITED_VEHICLE", u1, u2)
+        uf:RegisterUnitEvent("UNIT_CONNECTION", u1, u2)
+    else
+        uf:RegisterEvent("UNIT_NAME_UPDATE")
+        uf:RegisterEvent("UNIT_ENTERED_VEHICLE")
+        uf:RegisterEvent("UNIT_EXITED_VEHICLE")
+        uf:RegisterEvent("UNIT_CONNECTION")
+    end
+    partyUnitFrames[#partyUnitFrames + 1] = uf
+    return uf
+end
+
+local uf1 = CreatePartyUnitFrame("party1", "party2")
+if uf1.RegisterUnitEvent then
+    CreatePartyUnitFrame("party3", "party4")
+end
+
+SyncAuraEventRegistration = function()
+    local want = (db and db.showAuras) and true or false
+    if want == auraEventRegistered then return end
+    auraEventRegistered = want
+    for i = 1, #partyUnitFrames do
+        local uf = partyUnitFrames[i]
+        if want then
+            if uf.RegisterUnitEvent then
+                uf:RegisterUnitEvent("UNIT_AURA", uf.u1, uf.u2)
+            else
+                uf:RegisterEvent("UNIT_AURA")
+            end
+        else
+            uf:UnregisterEvent("UNIT_AURA")
+        end
     end
 end
 
@@ -415,11 +667,6 @@ local f = CreateFrame("Frame")
 f:RegisterEvent("ADDON_LOADED")
 f:RegisterEvent("PLAYER_ENTERING_WORLD")
 f:RegisterEvent("GROUP_ROSTER_UPDATE")
-f:RegisterEvent("UNIT_NAME_UPDATE")
-f:RegisterEvent("UNIT_ENTERED_VEHICLE")
-f:RegisterEvent("UNIT_EXITED_VEHICLE")
-f:RegisterEvent("UNIT_CONNECTION")
-f:RegisterEvent("UNIT_AURA")
 f:RegisterEvent("PLAYER_REGEN_DISABLED")
 f:RegisterEvent("PLAYER_REGEN_ENABLED")
 
@@ -431,34 +678,20 @@ f:SetScript("OnEvent", function(self, event, arg1)
             if MPC_DB[k] == nil then MPC_DB[k] = v end
         end
         db = MPC_DB
+        SyncAuraEventRegistration()
 
         if PartyFrame and type(PartyFrame.UpdatePartyFrames) == "function" then
             hooksecurefunc(PartyFrame, "UpdatePartyFrames", UpdateAll)
         end
         if type(UnitFrameHealthBar_Update) == "function" then
-            hooksecurefunc("UnitFrameHealthBar_Update", function(bar)
-                if not bar then return end
-                local parent = bar.unitFrame or bar.partyFrame
-                if not parent and bar.GetParent then
-                    parent = bar:GetParent()
-                    if parent and not hooked[parent] and parent.GetParent then parent = parent:GetParent() end
-                end
-                if parent and hooked[parent] then ApplyToFrame(parent) end
-            end)
+            hooksecurefunc("UnitFrameHealthBar_Update", OnHealthBarUpdate)
         end
         CreateOptionsPanel()
         self:UnregisterEvent("ADDON_LOADED")
         return
     end
     if not db then return end
-    if event == "UNIT_AURA" then
-        if not db.showAuras then return end
-        for frame in pairs(hooked) do
-            if GetUnit(frame) == arg1 then UpdateAuras(frame) end
-        end
-        return
-    end
-    C_Timer.After(0, UpdateAll)
+    QueueUpdateAll()
 end)
 
 local PANEL_NAME = "Mirra's Party Colors"
@@ -506,10 +739,9 @@ local function CreateCheckbox(parent, key, label, desc, anchor, yOffset)
     return cb
 end
 
-CreateOptionsPanel = function()
-    panel = CreateFrame("Frame")
-    panel:Hide()
-    panel.name = PANEL_NAME
+local function BuildOptionsPanel()
+    if panel.built then return end
+    panel.built = true
 
     local title = panel:CreateFontString(nil, "ARTWORK", "GameFontNormalLarge")
     title:SetPoint("TOPLEFT", 16, -16)
@@ -751,6 +983,16 @@ CreateOptionsPanel = function()
         RefreshDummies()
     end
     panel:SetScript("OnShow", panel.Refresh)
+end
+
+CreateOptionsPanel = function()
+    panel = CreateFrame("Frame")
+    panel:Hide()
+    panel.name = PANEL_NAME
+    panel:SetScript("OnShow", function(self)
+        BuildOptionsPanel()
+        self:Refresh()
+    end)
 
     if Settings and Settings.RegisterCanvasLayoutCategory then
         settingsCategory = Settings.RegisterCanvasLayoutCategory(panel, PANEL_NAME)
@@ -782,5 +1024,5 @@ SlashCmdList.MPC = function(msg)
         return
     end
     UpdateAll()
-    if panel and panel:IsShown() then panel:Refresh() end
+    if panel and panel:IsShown() and panel.Refresh then panel:Refresh() end
 end
